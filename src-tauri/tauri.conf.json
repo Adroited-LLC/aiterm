@@ -38,6 +38,13 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "linux": {
+      "rpm": {
+        "files": {
+          "/usr/share/applications/com.adroited.aiterm.desktop": "packaging/com.adroited.aiterm.desktop"
+        }
+      }
+    }
   }
 }

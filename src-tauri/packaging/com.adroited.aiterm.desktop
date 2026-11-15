@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=aiterm
+Comment=AI terminal workspace
+Exec=aiterm
+Icon=aiterm
+StartupWMClass=com.adroited.aiterm
+Terminal=false
+Type=Application
+Categories=Development;TerminalEmulator;
