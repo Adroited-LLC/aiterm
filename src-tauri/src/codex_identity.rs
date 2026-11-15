@@ -21,26 +21,6 @@ pub(crate) fn resolve(root_pid: u32) -> Option<String> {
 
 fn resolve_at(root_pid: u32, proc_root: &Path, sessions: &Path) -> Option<String> {
     let sessions = fs::canonicalize(sessions).ok()?;
-    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-    for entry in fs::read_dir(proc_root).ok()?.flatten() {
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|s| s.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        let Ok(status) = fs::read_to_string(entry.path().join("status")) else {
-            continue;
-        };
-        if let Some(parent) = status
-            .lines()
-            .find_map(|line| line.strip_prefix("PPid:")?.trim().parse::<u32>().ok())
-        {
-            children.entry(parent).or_default().push(pid);
-        }
-    }
-
     let mut pending = vec![root_pid];
     let mut visited = HashSet::new();
     let mut paths = HashSet::new();
@@ -49,8 +29,16 @@ fn resolve_at(root_pid: u32, proc_root: &Path, sessions: &Path) -> Option<String
         if !visited.insert(pid) {
             continue;
         }
-        pending.extend(children.get(&pid).into_iter().flatten().copied());
         let process = proc_root.join(pid.to_string());
+        // Linux records children per thread. Walking only this PTY subtree
+        // avoids reading every process's large status file every two seconds
+        // for every open tab. Include worker threads: a harness can spawn a
+        // child outside its main thread. An unreadable live subtree is unknown,
+        // never evidence that a competing owner does not exist.
+        let Some(children) = process_children(&process)? else {
+            continue; // this process exited during discovery
+        };
+        pending.extend(children);
         let is_codex = fs::read_to_string(process.join("comm"))
             .is_ok_and(|comm| comm.trim() == "codex")
             || fs::read_link(process.join("exe"))
@@ -103,6 +91,31 @@ fn resolve_at(root_pid: u32, proc_root: &Path, sessions: &Path) -> Option<String
         return None;
     }
     Some(newest.id)
+}
+
+/// Outer None means discovery failed; inner None is a process that exited.
+fn process_children(process: &Path) -> Option<Option<Vec<u32>>> {
+    let tasks = match fs::read_dir(process.join("task")) {
+        Ok(tasks) => tasks,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !process.exists() => {
+            return Some(None);
+        }
+        Err(_) => return None,
+    };
+    let mut children = Vec::new();
+    for task in tasks {
+        let task = task.ok()?;
+        let list = match fs::read_to_string(task.path().join("children")) {
+            Ok(list) => list,
+            // Threads may exit while we enumerate them.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !task.path().exists() => continue,
+            Err(_) => return None,
+        };
+        for child in list.split_whitespace() {
+            children.push(child.parse::<u32>().ok()?);
+        }
+    }
+    Some(Some(children))
 }
 
 // Outer None means unreadable/incomplete metadata, so ownership is unknown;
@@ -181,6 +194,13 @@ mod tests {
             fs::create_dir_all(path.join("fd")).unwrap();
             fs::write(path.join("status"), format!("PPid:\t{parent}\n")).unwrap();
             fs::write(path.join("comm"), name).unwrap();
+            fs::create_dir_all(path.join(format!("task/{pid}"))).unwrap();
+            fs::write(path.join(format!("task/{pid}/children")), "").unwrap();
+            let parent_children = self.0.join(format!("proc/{parent}/task/{parent}/children"));
+            if let Ok(mut children) = fs::read_to_string(&parent_children) {
+                children.push_str(&format!(" {pid}"));
+                fs::write(parent_children, children).unwrap();
+            }
         }
         fn rollout(&self, pid: u32, fd: u32, id: &str, source: serde_json::Value, thread: &str) {
             let path = self.0.join(format!("sessions/rollout-{id}.jsonl"));
@@ -219,6 +239,35 @@ mod tests {
         f.rollout(200, 3, "unrelated", "cli".into(), "user");
         fs::write(f.0.join("proc/102/cmdline"), "codex\0resume\0old-id").unwrap();
         assert_eq!(f.resolve().as_deref(), Some("current"));
+    }
+
+    #[test]
+    fn follows_children_spawned_by_worker_threads_without_scanning_other_processes() {
+        let f = Fixture::new();
+        f.process(100, 1, "launcher");
+        f.process(101, 100, "codex");
+        f.rollout(101, 3, "current", "cli".into(), "user");
+        // Move the child from the main thread's list to a worker's list.
+        fs::write(f.0.join("proc/100/task/100/children"), "").unwrap();
+        fs::create_dir(f.0.join("proc/100/task/150")).unwrap();
+        fs::write(f.0.join("proc/100/task/150/children"), "101 999").unwrap();
+        // 999 has exited; unrelated system processes have no readable metadata.
+        fs::create_dir(f.0.join("proc/200")).unwrap();
+        fs::remove_file(f.0.join("proc/101/status")).unwrap();
+        fs::remove_file(f.0.join("proc/100/status")).unwrap();
+        assert_eq!(f.resolve().as_deref(), Some("current"));
+    }
+
+    #[test]
+    fn unreadable_live_subtree_does_not_silently_choose_another_owner() {
+        let f = Fixture::new();
+        f.process(100, 1, "codex");
+        f.process(101, 100, "codex");
+        f.rollout(100, 3, "current", "cli".into(), "user");
+        let children = f.0.join("proc/101/task/101/children");
+        fs::remove_file(&children).unwrap();
+        fs::create_dir(children).unwrap(); // read fails even when tests run as root
+        assert_eq!(f.resolve(), None);
     }
 
     #[test]

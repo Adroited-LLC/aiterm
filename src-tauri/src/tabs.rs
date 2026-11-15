@@ -2960,6 +2960,23 @@ struct AttachmentState {
     mailbox: Arc<EventMailbox>,
 }
 
+/// Codex puts a ten-frame braille spinner in OSC 0 while working. It is
+/// terminal decoration, not a session rename: publishing every frame makes
+/// every desktop/device redraw its session roster ten times a second. Keep
+/// the raw PTY stream intact, but use the stable title for shared metadata.
+fn session_title<'a>(agent: Option<&str>, title: &'a str) -> &'a str {
+    if agent == Some("codex") {
+        if let Some((prefix, rest)) = title.split_once(' ') {
+            if matches!(prefix, "⠋" | "⠙" | "⠹" | "⠸" | "⠼" | "⠴" | "⠦" | "⠧" | "⠇" | "⠏")
+                && !rest.is_empty()
+            {
+                return rest;
+            }
+        }
+    }
+    title
+}
+
 struct TabSink {
     registry: Weak<RegistryInner>,
     tab: Weak<TabCell>,
@@ -3033,11 +3050,16 @@ impl PtySink for TabSink {
                         .descriptor
                         .text_bytes()
                         .saturating_sub(live.descriptor.title.len());
+                    let title = session_title(live.descriptor.agent_id.as_deref(), &title);
                     let title =
-                        truncate_utf8(&title, MAX_TAB_DESCRIPTOR_TEXT_BYTES.saturating_sub(other));
-                    live.descriptor.title = title.clone();
-                    live.enqueue_control_all(TabEvent::Title(title));
-                    Some(live.descriptor.clone())
+                        truncate_utf8(title, MAX_TAB_DESCRIPTOR_TEXT_BYTES.saturating_sub(other));
+                    if live.descriptor.title == title {
+                        None
+                    } else {
+                        live.descriptor.title = title.clone();
+                        live.enqueue_control_all(TabEvent::Title(title));
+                        Some(live.descriptor.clone())
+                    }
                 } else {
                     None
                 };
@@ -3148,6 +3170,68 @@ mod tests {
             )
             .unwrap();
         (registry, id)
+    }
+
+    #[test]
+    fn codex_spinner_frames_do_not_publish_session_renames() {
+        let (registry, id) = identity_registry();
+        let tab = registry.inner.tab(&id).unwrap();
+        let sink = TabSink {
+            registry: Arc::downgrade(&registry.inner),
+            tab: Arc::downgrade(&tab),
+        };
+        let changes = registry.subscribe_changes();
+        changes.recv_timeout(Duration::from_secs(1)).unwrap(); // initial snapshot
+        let attachment = registry.attach(&id, AttachmentKind::Desktop).unwrap();
+        while attachment.events.try_recv().is_ok() {}
+        while changes.recv_timeout(Duration::ZERO).is_ok() {}
+        let mut raw = Vec::new();
+        for spinner in ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] {
+            let output = format!("\x1b]0;{spinner} Build café | project\x07");
+            sink.output(1, output.as_bytes());
+            raw.extend_from_slice(output.as_bytes());
+        }
+        assert_eq!(registry.get(&id).unwrap().title(), "Build café | project");
+        let mut renames = 0;
+        while let Ok(change) = changes.recv_timeout(Duration::ZERO) {
+            if matches!(change, TabRegistryEvent::Changed { .. }) {
+                renames += 1;
+            }
+        }
+        assert_eq!(renames, 1);
+        let mut delivered = Vec::new();
+        let mut titles = 0;
+        while let Ok(event) = attachment.events.try_recv() {
+            match event {
+                TabEvent::Raw(bytes) => delivered.extend(bytes),
+                TabEvent::Title(_) => titles += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(delivered, raw, "terminal bytes must stay untouched");
+        assert_eq!(titles, 1);
+        // Stopping the spinner does not rename the session either.
+        sink.output(1, b"\x1b]0;Build caf\xc3\xa9 | project\x07");
+        assert!(changes.recv_timeout(Duration::ZERO).is_err());
+        // A real title change still reaches desktop and remote consumers.
+        sink.output(1, b"\x1b]0;Another task\x07");
+        assert!(matches!(
+            changes.recv_timeout(Duration::ZERO),
+            Ok(TabRegistryEvent::Changed { .. })
+        ));
+        assert_eq!(registry.get(&id).unwrap().title(), "Another task");
+    }
+
+    #[test]
+    fn title_normalization_preserves_other_agents_and_non_spinner_titles() {
+        for agent in [None, Some("claude"), Some("shell")] {
+            assert_eq!(session_title(agent, "⠋ a title"), "⠋ a title");
+        }
+        for title in [
+            "ordinary title", "⠋", "⠋ ", "⠋not a spinner", "⣿ braille text", "✓ Complete",
+        ] {
+            assert_eq!(session_title(Some("codex"), title), title);
+        }
     }
 
     #[test]

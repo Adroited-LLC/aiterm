@@ -32,6 +32,7 @@ pub mod rendercost;
 pub mod services;
 pub mod sessions;
 pub mod spine;
+mod startup_resume;
 pub mod svg;
 pub mod tabs;
 pub mod taskbar;
@@ -282,6 +283,7 @@ pub fn run() {
             // retained for the structured handlers and Iroh configuration,
             // but it never starts a second phone listener.
             remote::start_on_launch(app.handle().clone(), tabs.clone(), startup_services.clone());
+            startup_resume::start(tabs.clone());
 
             // Ask for the saved size less whatever this desktop's decorations
             // add to it. Runs after the plugin's own restore, so it wins.
