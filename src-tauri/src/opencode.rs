@@ -4,8 +4,9 @@
 //! Every other engine aiterm reads keeps one file per conversation, and the
 //! rest of the app is shaped around that: a session *is* a path, previews and
 //! the search indexer open it and read lines. OpenCode keeps everything in
-//! `~/.local/share/opencode/opencode.db` — three tables, `session`, `message`
-//! and `part` — so there is no per-session file to hand anyone. That is why
+//! `~/.local/share/opencode/opencode.db` — v1 uses `session`, `message` and
+//! `part`; v2.3 uses `session_v2` and inline `session_message` content — so
+//! there is no per-session file to hand anyone. That is why
 //! [`crate::sessions::SessionProvider::messages`] exists: this backend answers
 //! with the conversation itself instead of a path to it.
 //!
@@ -84,7 +85,7 @@ pub(crate) fn valid_id(id: &str) -> bool {
 /// `None` covers every way this can decline — no `sqlite3`, no database, a
 /// timeout, a non-zero exit — because they are all the same thing to a caller
 /// listing sessions: OpenCode has nothing to show.
-fn query(sql: &str) -> Option<String> {
+fn raw_query(sql: &str) -> Option<String> {
     let bin = crate::agents::which("sqlite3")?;
     let db = db_path()?;
     let out = crate::agents::run_bounded(
@@ -93,6 +94,58 @@ fn query(sql: &str) -> Option<String> {
         QUERY_TIMEOUT,
     )?;
     Some(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// OpenCode 2.3 retains the empty v1 tables after migrating conversations to
+/// session_v2/session_message. Normalize those read-only records for the same
+/// readers used by v1. Never create compatibility tables in OpenCode's database.
+const V2_READ_CTES: &str = r#"
+with session as (
+    select id, title, directory, time_created, time_updated, parent_id,
+           time_archived, permission,
+           case when json_valid(model) then
+               json_extract(model, '$.providerID') || '/' || json_extract(model, '$.id')
+           else model end as model
+    from main.session_v2
+    union all
+    select id, title, directory, time_created, time_updated, parent_id,
+           time_archived, permission, model
+    from main.session where id not in (select id from main.session_v2)
+), message as (
+    select id, session_id, time_created, time_updated,
+           json_set(data, '$.role', type,
+                    '$.modelID', json_extract(data, '$.model.id'),
+                    '$.providerID', json_extract(data, '$.model.providerID')) as data
+    from main.session_message
+    union all
+    select id, session_id, time_created, time_updated, data
+    from main.message where session_id not in (select id from main.session_v2)
+), part as (
+    select m.id as message_id, m.session_id,
+           m.seq * 1000000 + cast(p.key as integer) as time_created,
+           case when json_extract(p.value, '$.type') = 'tool' then
+               json_set(p.value, '$.tool', json_extract(p.value, '$.name'))
+           else p.value end as data
+    from main.session_message m, json_each(
+        case when m.type = 'assistant' then coalesce(json_extract(m.data, '$.content'), '[]')
+             when m.type = 'user' then json_array(json_object(
+                 'type', 'text', 'text', json_extract(m.data, '$.text')))
+             else '[]' end
+    ) p
+    union all
+    select message_id, session_id, time_created, data
+    from main.part where session_id not in (select id from main.session_v2)
+)
+"#;
+
+fn query(sql: &str) -> Option<String> {
+    let v2 = raw_query("select name from sqlite_master where type='table' and name='session_v2'")
+        .is_some_and(|rows| rows.contains("session_v2"));
+    if v2 {
+        raw_query(&format!("{V2_READ_CTES}{sql}"))
+    } else {
+        raw_query(sql)
+    }
 }
 
 /// One row of the session query, spelled the way sqlite3's `-json` mode emits
@@ -439,7 +492,18 @@ pub fn session_model(session_id: &str) -> Option<(String, String)> {
            and json_extract(data, '$.role') = 'assistant' \
          order by time_created desc limit 1"
     );
-    query(&sql).and_then(|json| parse_session_model(&json))
+    query(&sql)
+        .and_then(|json| parse_session_model(&json))
+        .or_else(|| {
+            // A newly created v2 session can have a selected model before its
+            // first assistant reply. Preserve it rather than launch the default.
+            query(&format!(
+                "select substr(model, 1, instr(model, '/') - 1) as provider, \
+                    substr(model, instr(model, '/') + 1) as model \
+             from session where id = '{session_id}' and instr(model, '/') > 0"
+            ))
+            .and_then(|json| parse_session_model(&json))
+        })
 }
 
 /// sqlite3's JSON for the query above → the pair, when both halves are there.
@@ -834,6 +898,31 @@ where
     let transaction = connection
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|error| format!("could not lock OpenCode database: {error}"))?;
+
+    // The v1 trash format does not cover v2's events, inbox, instructions and
+    // other related rows. Refuse before writing a dump or deleting anything.
+    let has_v2: bool = transaction
+        .query_row(
+            "select exists(select 1 from sqlite_master where type='table' and name='session_v2')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if has_v2 {
+        let is_v2: bool = transaction
+            .query_row(
+                "select exists(select 1 from session_v2 where id=?1)",
+                [session_id],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        if is_v2 {
+            return Err(
+                "Delete OpenCode 2 sessions using OpenCode; AITerm's trash format supports v1 only"
+                    .into(),
+            );
+        }
+    }
 
     let tree = tree_sql(session_id);
     let sessions = transaction_rows(
@@ -1482,6 +1571,45 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn v2_delete_refuses_before_dumping_or_modifying_either_schema() {
+        let root = std::env::temp_dir().join(format!("aiterm-v2-delete-{}", uuid::Uuid::new_v4()));
+        let database = root.join("store/opencode.db");
+        let trash_path = root.join("trash");
+        std::fs::create_dir_all(&trash_path).unwrap();
+        let id = "ses_v2delete";
+        fixture_database(&database, id, "Legacy sentinel");
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        connection.execute_batch("create table session_v2 (id text primary key); insert into session_v2 values ('ses_v2delete');").unwrap();
+        drop(connection);
+        let trash = fixture_directory(&trash_path);
+        let error = delete_to_trash_from_path_with_hooks(
+            id,
+            &database,
+            &trash,
+            || {},
+            || {},
+            || Ok(()),
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert!(error.contains("using OpenCode"));
+        assert!(fixture_has_session(&database, id));
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        assert_eq!(
+            connection
+                .query_row("select count(*) from session_v2", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(std::fs::read_dir(&trash_path).unwrap().count(), 0);
+        drop(connection);
+        drop(trash);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn sqlite_can_commit_with_normal_journaling_through_a_held_object_fd() {
         let root = std::env::temp_dir().join(format!(
             "aiterm-opencode-object-fd-probe-{}",
@@ -1780,5 +1908,116 @@ mod tests {
         assert_eq!(dump_meta(&p), None);
         std::fs::remove_file(&p).unwrap();
         assert_eq!(dump_meta(std::path::Path::new("/nonexistent.jsonl")), None);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod v2_tests {
+    use super::*;
+
+    fn fixture() -> rusqlite::Connection {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(r#"
+            create table session (id text, title text, directory text,
+                time_created integer, time_updated integer, parent_id text,
+                time_archived integer, permission text, model text);
+            create table message (id text, session_id text, time_created integer,
+                time_updated integer, data text);
+            create table part (message_id text, session_id text, time_created integer, data text);
+            create table session_v2 as select * from session;
+            create table session_message (id text, session_id text, type text,
+                seq integer, time_created integer, time_updated integer, data text);
+            insert into session values
+                ('ses_new', 'stale duplicate', '/old', 1, 1, null, null, null, null),
+                ('ses_legacy', 'Legacy conversation', '/legacy', 1, 2, null, null, null, null);
+            insert into session_v2 values
+                ('ses_new', 'New conversation', '/new', 1000, 4000, null, null, null,
+                 '{"id":"vendor/model","providerID":"openrouter"}'),
+                ('ses_child', 'Child', '/new', 1000, 3000, 'ses_new', null, null, null),
+                ('ses_archived', 'Archived', '/new', 1000, 3000, null, 3000, null, null);
+            insert into message values
+                ('old', 'ses_new', 1, 1, '{"role":"user"}'),
+                ('legacy', 'ses_legacy', 1, 1, '{"role":"user"}');
+            insert into part values
+                ('old', 'ses_new', 1, '{"type":"text","text":"stale text"}'),
+                ('legacy', 'ses_legacy', 1, '{"type":"text","text":"legacy text"}');
+            insert into session_message values
+                ('user', 'ses_new', 'user', 1, 1000, 1000,
+                 '{"time":{"created":1000},"text":"question","files":[]}'),
+                ('assistant', 'ses_new', 'assistant', 2, 2000, 3000,
+                 '{"time":{"created":2000,"completed":3000},
+                   "model":{"id":"vendor/model","providerID":"openrouter"},
+                   "tokens":{"input":10,"output":3,"cache":{"read":2,"write":0}},
+                   "content":[{"type":"text","text":"first"},
+                              {"type":"reasoning","text":"hidden reasoning"},
+                              {"type":"tool","name":"write","state":{"input":{"filePath":"/new/file.rs"}}},
+                              {"type":"text","text":"second"}]}'),
+                ('system', 'ses_new', 'system', 3, 3500, 3500,
+                 '{"text":"internal system message"}');
+        "#).unwrap();
+        db
+    }
+
+    fn rows(db: &mut rusqlite::Connection, sql: &str) -> String {
+        let tx = db.transaction().unwrap();
+        serde_json::to_string(&transaction_rows(&tx, &format!("{V2_READ_CTES}{sql}")).unwrap())
+            .unwrap()
+    }
+
+    #[test]
+    fn discovers_v2_and_legacy_without_stale_duplicates_or_children() {
+        let mut db = fixture();
+        let sessions = parse_sessions(&rows(&mut db, SESSIONS_SQL));
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0].id, "ses_new");
+        assert_eq!(sessions[0].title, "New conversation");
+        assert_eq!(sessions[0].project_path, "/new");
+        assert_eq!(sessions[1].id, "ses_legacy");
+    }
+
+    #[test]
+    fn previews_inline_content_in_order_without_tools_or_reasoning() {
+        let mut db = fixture();
+        let sql = "select p.message_id, m.data as message_data, p.data as part_data \
+                   from part p join message m on m.id=p.message_id \
+                   where p.session_id='ses_new' and json_extract(p.data,'$.type')='text' \
+                   order by m.time_created, p.time_created";
+        assert_eq!(
+            parse_messages(&rows(&mut db, sql)),
+            vec![
+                ("user".into(), "question".into()),
+                ("assistant".into(), "first\nsecond".into()),
+            ]
+        );
+        let legacy = sql.replace("ses_new", "ses_legacy");
+        assert_eq!(
+            parse_messages(&rows(&mut db, &legacy)),
+            vec![("user".into(), "legacy text".into())]
+        );
+    }
+
+    #[test]
+    fn v2_model_tools_tokens_and_completion_reach_existing_readers() {
+        let mut db = fixture();
+        let session = rows(&mut db, "select directory,title,time_created,time_updated,model,permission from session where id='ses_new'");
+        let parts = rows(&mut db, "select p.message_id,m.data as message_data,p.data as part_data from part p join message m on m.id=p.message_id where p.session_id='ses_new' order by m.time_created,p.time_created");
+        let detail = parse_detail("ses_new", &session, &parts);
+        assert_eq!(detail.tool_calls, 1);
+        assert_eq!(detail.output_tokens, 3);
+        assert_eq!(detail.context_tokens, Some(12));
+        assert!(detail.models.iter().any(|m| m == "vendor/model"));
+        let model = rows(&mut db, "select json_extract(data,'$.providerID') as provider,json_extract(data,'$.modelID') as model from message where session_id='ses_new' and json_extract(data,'$.role')='assistant' order by time_created desc limit 1");
+        assert_eq!(
+            parse_session_model(&model),
+            Some(("openrouter".into(), "vendor/model".into()))
+        );
+        let state = rows(&mut db, "select (json_extract(m.data,'$.time.completed') is null) as open,s.directory from message m join session s on s.id=m.session_id where m.session_id='ses_new' and json_extract(m.data,'$.role')='assistant' order by m.time_created desc limit 1");
+        assert_eq!(parse_open_turn(&state), Some((false, Some("/new".into()))));
+        assert_eq!(
+            db.query_row("select count(*) from session_v2", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            3
+        );
     }
 }
