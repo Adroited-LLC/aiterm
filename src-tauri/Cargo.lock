@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "aiterm"
-version = "0.10.115"
+version = "0.10.116"
 dependencies = [
  "aiterm-relay-protocol",
  "alacritty_terminal",

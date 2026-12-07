@@ -2029,14 +2029,13 @@ body.dragging * { pointer-events: none; }
 }
 .mb-pin {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   font-size: 11px;
   color: var(--accent);
   margin-bottom: 8px;
 }
-/* The pin names a host the policy refuses — the one state where this line is
-   describing a route that cannot run. */
 .mb-pin-warn { color: var(--red); }
 .ep-list { display: flex; flex-direction: column; margin-top: 8px; overflow-x: auto; }
 /* One host's offer of this model: name, quantization, price, context, uptime. */
@@ -2073,6 +2072,8 @@ body.dragging * { pointer-events: none; }
 .ep-row:hover:not(:disabled) { background: var(--bg-hover); }
 .ep-row.on { background: color-mix(in srgb, var(--accent) 12%, transparent); }
 .ep-row.on .ep-name { color: var(--accent); }
+.ep-role { color: var(--accent); text-align: right; }
+.ep-row:disabled { cursor: default; }
 /* Excluded by the policy or a ceiling: still listed, because seeing which
    hosts a rule removes is most of the value of the rule. */
 .ep-row.off { color: var(--text-dim); background: var(--bg); cursor: default; }

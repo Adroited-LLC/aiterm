@@ -334,7 +334,11 @@ export default function ModelAccess({ focusProvider }: Props) {
    * route it is amending from the list the previous write returned rather than
    * from the render that scheduled it.
    */
-  const applyRoute = (modelId: string, build: (cur: Route | undefined) => Route) => {
+  const applyRoute = (
+    modelId: string,
+    build: (cur: Route | undefined) => Route | undefined,
+    refreshEndpoints = false,
+  ) => {
     const provId = browsing;
     if (!provId) return routeQ.current;
     setEpErr(null);
@@ -345,11 +349,13 @@ export default function ModelAccess({ focusProvider }: Props) {
       const prov = provsRef.current?.find((x) => x.id === provId);
       if (!prov) return;
       try {
-        const list = await providerRouteSet(provId, modelId, build(prov.routes[modelId]));
+        const route = build(prov.routes[modelId]);
+        if (!route) return;
+        const list = await providerRouteSet(provId, modelId, route);
         provsRef.current = list;
         setProviders(list);
-        // The rows carry `excluded`, which the new pin or ceiling may change.
-        if (showing) {
+        // A new ceiling can change which endpoints are excluded.
+        if (refreshEndpoints && showing) {
           const rows = await providerModelEndpoints(provId, modelId);
           if (browsingRef.current !== provId) return;   // switched away mid-flight
           setEndpoints((e) => ({ ...e, [modelId]: rows }));
@@ -362,18 +368,18 @@ export default function ModelAccess({ focusProvider }: Props) {
     return routeQ.current;
   };
 
-  /** `null` unpins. An empty slug is neither: a row whose tag named no
-   *  provider parses to `slug: ""`, and storing that would write an order of
-   *  one nameless host — a pin that can only fail. Clicking such a row does
-   *  nothing rather than something wrong. */
-  const pin = (modelId: string, slug: string | null) => {
-    if (slug !== null && !slug) return routeQ.current;
-    return applyRoute(modelId, (cur) => ({
-      order: slug ? [slug] : [],
-      allow_fallbacks: false,      // a pin means only that host
-      max_price: cur?.max_price ?? {},
-    }));
-  };
+  const pin = (modelId: string, slug: string | null) =>
+    applyRoute(modelId, (cur) => {
+      const order = cur?.order ?? [];
+      if (slug !== null && (!slug || order.includes(slug) || order.length >= 2)) {
+        return undefined;
+      }
+      return {
+        order: slug === null ? [] : [...order, slug],
+        allow_fallbacks: false,
+        max_price: cur?.max_price ?? {},
+      };
+    });
 
   const capKey = (modelId: string, side: keyof MaxPrice) => `${modelId}:${side}`;
 
@@ -426,7 +432,7 @@ export default function ModelAccess({ focusProvider }: Props) {
       const max_price: MaxPrice = { ...(cur?.max_price ?? {}) };
       if (n === undefined) delete max_price[side]; else max_price[side] = n;
       return { order: cur?.order ?? [], allow_fallbacks: false, max_price };
-    });
+    }, true);
   };
 
   /**
@@ -674,6 +680,7 @@ export default function ModelAccess({ focusProvider }: Props) {
   // The card follows the pick, or the first match — so it always shows
   // something while there is anything to show.
   const sel = shown.find((m) => m.id === picked) ?? shown[0];
+  const [primary, ...fallbacks] = (sel && browsingProv?.routes[sel.id]?.order) ?? [];
 
   const copyId = (id: string) => {
     navigator.clipboard?.writeText(id);
@@ -1236,20 +1243,20 @@ export default function ModelAccess({ focusProvider }: Props) {
                     {sel.description && <div className="mb-desc">{sel.description}</div>}
                     {isOpenRouter && (
                       <div className="ep">
-                        {browsingProv?.routes[sel.id]?.order[0] && (
+                        {primary && (
                           <div className="mb-pin">
-                            Pinned to {browsingProv.routes[sel.id].order[0]} — no fallback
-                            {/* A pin is "only this host" and the policy is
-                                "not this host" — together they leave nowhere
-                                to route, so the contradiction is said here
-                                rather than discovered as a failed request. */}
-                            {pol?.resolved_ignore[browsingProv.routes[sel.id].order[0]] && (
-                              <span className="mb-pin-warn">
-                                — your policy now blocks this host; every request will fail
+                            <span>
+                              Primary <strong>{primary}</strong>
+                              {pol?.resolved_ignore[primary] && <span className="mb-pin-warn"> (blocked by policy)</span>}
+                            </span>
+                            {fallbacks.map((slug) => (
+                              <span key={slug}>
+                                Fallback <strong>{slug}</strong>
+                                {pol?.resolved_ignore[slug] && <span className="mb-pin-warn"> (blocked by policy)</span>}
                               </span>
-                            )}
+                            ))}
                             <button className="act-btn" onClick={() => pin(sel.id, null)}>
-                              Unpin
+                              Clear providers
                             </button>
                           </div>
                         )}
@@ -1267,6 +1274,13 @@ export default function ModelAccess({ focusProvider }: Props) {
                                 && <div className="set-hint mb-wait">Asking the provider…</div>
                             ) : (
                               <>
+                                <div className="set-hint">
+                                  {fallbacks.length > 0
+                                    ? "Clear providers to choose a new primary and fallback."
+                                    : primary
+                                      ? "Select another provider as the fallback."
+                                      : "Select a primary provider, then a fallback."}
+                                </div>
                                 {/* Cheapest first, and the headings say what
                                     each column of figures is — "1M / 99.6%"
                                     told you nothing on its own. */}
@@ -1278,31 +1292,44 @@ export default function ModelAccess({ focusProvider }: Props) {
                                   <span>Up</span>
                                   <span />
                                 </div>
-                                {endpoints[sel.id].map((e) => (
-                                  <button
-                                    key={e.tag}
-                                    className={"ep-row"
-                                      + (e.excluded ? " off" : "")
-                                      + (browsingProv?.routes[sel.id]?.order[0] === e.slug ? " on" : "")}
-                                    disabled={!!e.excluded}
-                                    title={e.excluded ? `Excluded: ${e.excluded}` : `Pin ${e.provider_name}`}
-                                    onClick={() => pin(sel.id, e.slug)}
-                                  >
-                                    <span className="ep-name">
-                                      <BrandIcon name={brandForName(e.provider_name)} size={12} className="inline" />
-                                      {e.provider_name}
-                                    </span>
-                                    <span className="ep-tag" data-label="Quantization">{e.quantization ?? ""}</span>
-                                    <span className="ep-price" data-label="In / out $/M">
-                                      {fmtPrice(e.prompt_price)} / {fmtPrice(e.completion_price)}
-                                    </span>
-                                    <span className="ep-ctx" data-label="Context">{fmtCtx(e.context_length)}</span>
-                                    <span className="ep-up" data-label="Uptime">
-                                      {e.uptime_30m == null ? "—" : `${e.uptime_30m.toFixed(1)}%`}
-                                    </span>
-                                    {e.excluded && <span className="ep-off" data-label="Excluded">{e.excluded}</span>}
-                                  </button>
-                                ))}
+                                {endpoints[sel.id].map((e) => {
+                                  const role = primary === e.slug ? "Primary"
+                                    : fallbacks.includes(e.slug) ? "Fallback" : null;
+                                  const disabled = !!e.excluded || !e.slug || !!role || fallbacks.length > 0;
+                                  const title = e.excluded ? `Excluded: ${e.excluded}`
+                                    : role ?? (!e.slug ? "Provider unavailable"
+                                      : fallbacks.length > 0 ? "Clear providers to change the selection"
+                                        : `Set ${e.provider_name} as ${primary ? "fallback" : "primary"}`);
+                                  return (
+                                    <button
+                                      type="button"
+                                      key={e.tag}
+                                      className={"ep-row"
+                                        + (e.excluded ? " off" : "")
+                                        + (role ? " on" : "")}
+                                      disabled={disabled}
+                                      aria-pressed={!!role}
+                                      title={title}
+                                      onClick={() => pin(sel.id, e.slug)}
+                                    >
+                                      <span className="ep-name">
+                                        <BrandIcon name={brandForName(e.provider_name)} size={12} className="inline" />
+                                        {e.provider_name}
+                                      </span>
+                                      <span className="ep-tag" data-label="Quantization">{e.quantization ?? ""}</span>
+                                      <span className="ep-price" data-label="In / out $/M">
+                                        {fmtPrice(e.prompt_price)} / {fmtPrice(e.completion_price)}
+                                      </span>
+                                      <span className="ep-ctx" data-label="Context">{fmtCtx(e.context_length)}</span>
+                                      <span className="ep-up" data-label="Uptime">
+                                        {e.uptime_30m == null ? "—" : `${e.uptime_30m.toFixed(1)}%`}
+                                      </span>
+                                      {e.excluded
+                                        ? <span className="ep-off" data-label="Excluded">{e.excluded}</span>
+                                        : role && <span className="ep-role">{role}</span>}
+                                    </button>
+                                  );
+                                })}
                                 <div className="set-hint">
                                   A pin names a provider, not a quantization — <code>wafer</code> and
                                   {" "}<code>wafer/fast</code> are two rows and one slug.

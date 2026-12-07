@@ -280,21 +280,13 @@ fn attribution(host: Option<&str>, cost: Option<f64>) -> Option<String> {
     (!bits.is_empty()).then(|| bits.join(" · "))
 }
 
-/// The note under a failed request for a pinned model. A pin sends
-/// `allow_fallbacks: false`, so a refusal from the pinned host is the pin
-/// working, not the session breaking — but only if we say which pin.
-///
-/// `None` unless a provider actually answered: a request that never reached a
-/// host says nothing about routing, and naming the pin there would assert a
-/// cause we do not know. `None` too for an unpinned model, whose failure is an
-/// ordinary failure.
+/// Describe the configured route when OpenRouter returns an error.
 fn pinned_note(model: &str, order: &[String], provider_answered: bool) -> Option<String> {
     if order.is_empty() || !provider_answered {
         return None;
     }
     Some(format!(
-        "{model} is pinned to {} with no fallback — a pinned host that cannot \
-         serve the request fails rather than rerouting.",
+        "{model} is pinned to {} in the listed order.",
         order.join(", ")
     ))
 }
@@ -481,9 +473,6 @@ pub fn run(start: Start) -> i32 {
             }
             Err(e) => {
                 eprintln!("\x1b[31m{}\x1b[0m", e.message());
-                // A pin is "only that host": say so when a host actually
-                // refused, or a refusal from a constraint the user set reads
-                // as a broken session. A dead network gets no such note.
                 let order = p
                     .routes
                     .get(&model)
@@ -801,12 +790,9 @@ mod tests {
         assert_eq!(attribution(None, None), None);
     }
 
-    /// A pinned model has one host and no fallback, so a refusal from that host
-    /// is the pin doing its job. Say which pin, or "only that host" reads as a
-    /// break — but say it only when a host answered: a request that never
-    /// reached one, and an unpinned model, both get silence.
+    /// Show the configured provider order only for an OpenRouter error.
     #[test]
-    fn only_a_hosts_refusal_of_a_pinned_model_names_the_pin() {
+    fn provider_errors_show_the_pinned_order() {
         let order = vec!["novita".to_string(), "deepinfra".to_string()];
         let note = pinned_note("z-ai/glm-5.2", &order, true).unwrap();
         assert!(note.contains("z-ai/glm-5.2"), "{note}");

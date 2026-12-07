@@ -142,10 +142,8 @@ fn effective_cap<'a>(p: &'a Provider, model: &str) -> &'a MaxPrice {
 /// `None` when there is nothing to send, so an unrouted model's request is
 /// byte-for-byte what it was before this feature existed.
 ///
-/// A pin sets `allow_fallbacks: false` — "only that host", per the decision
-/// recorded in the spec. A pinned host that is down, or priced above the
-/// ceiling, fails the request rather than routing elsewhere. That is the
-/// point; the caller is responsible for saying so when it reports the error.
+/// OpenRouter tries the listed providers in order. Disabling automatic
+/// fallbacks keeps other public providers out of the route.
 pub fn routing_block(p: &Provider, model: &str) -> Option<serde_json::Value> {
     let route = p.routes.get(model);
     let cap = effective_cap(p, model);
@@ -1288,7 +1286,7 @@ mod tests {
         p.routes.insert(
             "z-ai/glm-5.2".into(),
             Route {
-                order: vec!["novita".into()],
+                order: vec!["novita".into(), "deepinfra".into()],
                 allow_fallbacks: false,
                 ..Default::default()
             },
@@ -1296,7 +1294,10 @@ mod tests {
         let text = opencode_config_content(&p, "z-ai/glm-5.2").unwrap();
         let v: serde_json::Value = serde_json::from_str(&text).unwrap();
         let opts = &v["provider"]["openrouter"]["models"]["z-ai/glm-5.2"]["options"];
-        assert_eq!(opts["provider"]["order"], serde_json::json!(["novita"]));
+        assert_eq!(
+            opts["provider"]["order"],
+            serde_json::json!(["novita", "deepinfra"])
+        );
         assert_eq!(
             opts["provider"]["allow_fallbacks"],
             serde_json::json!(false)
